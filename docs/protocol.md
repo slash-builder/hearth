@@ -19,29 +19,41 @@ The reference hub does not yet apply the carrier-session-rate limit
 (5/minute per account from new IPs), which predates 2026-11-11 under the
 name "Connection rate".
 Rules added on 2026-11-11 that the reference implementations do not yet
-follow (checked against their source that day): the reference hub does
-not echo the `quickring.v1` subprotocol; resets its idle timer on
-WebSocket Ping/Pong frames; re-validates a session's registration only
-when a `TPing` arrives, not on its own clock, and treats a re-validation
-check that errors as passed, with no time limit; does not enforce a
-negotiated `max_envelope_size` lower than 1 MiB; fixes any lower
-`max_envelope_size` a client offers, with no 128 KiB floor, and caps
-an `RCatchUp` batch by entry count (500) rather than by the negotiated
-value; does not limit carrier-session establishment or unauthenticated
-sessions per source address; has no 10-second establishment deadline
-(only the 90-second idle timer); does not close the session on a
-zero-length binary message; closes on an oversized message without
-close code 1009 and, before `THello`, can hold a fragmented message
-plus its next frame, up to about 2 MiB, because its WebSocket library
-checks a message's size only after reading the whole frame; and never
-re-validates a session whose `THello`-time registration lookup failed.
-Fabric Kit does not offer `quickring.v1`, does not fail an upgrade
-response that names a subprotocol it did not offer, sends
-`TVersion.max_envelope_size` as 0 and does not enforce a negotiated
-ceiling, ignores a text message or a zero-length binary message
-instead of closing the session, and does not bound received messages
-at the 1 MiB ceiling before buffering them (its WebSocket library's
-defaults allow far more).
+follow (checked against their source that day):
+
+- **Reference hub (`quickring/hub`):**
+  - does not echo the `quickring.v1` subprotocol;
+  - resets its idle timer on WebSocket Ping/Pong frames;
+  - re-validates a session's registration only when a `TPing` arrives,
+    not on its own clock, and treats a re-validation check that errors
+    as passed, with no time limit;
+  - never re-validates a session whose `THello`-time registration
+    lookup failed;
+  - does not enforce a negotiated `max_envelope_size` lower than
+    1 MiB, fixes any lower `max_envelope_size` a client offers with no
+    128 KiB floor, does not bound a `TPublish` envelope at 96 KiB
+    (only its payload, at 64 KiB), and caps an `RCatchUp` batch by
+    entry count (500) rather than by the negotiated value, so one
+    batch can exceed even the 1 MiB hard ceiling;
+  - does not limit carrier-session establishment or unauthenticated
+    sessions per source address;
+  - has no 10-second establishment deadline (only the 90-second idle
+    timer);
+  - does not close the session on a zero-length binary message;
+  - closes on an oversized message without close code 1009 and, in any
+    state, can hold a fragmented message plus its next frame, up to
+    about 2 MiB, because its WebSocket library checks a message's size
+    only after reading the whole frame.
+- **Fabric Kit:**
+  - does not offer `quickring.v1` and does not fail an upgrade response
+    that names a subprotocol it did not offer;
+  - sends `TVersion.max_envelope_size` as 0 and does not enforce a
+    negotiated ceiling;
+  - ignores a text message or a zero-length binary message instead of
+    closing the session;
+  - does not bound received messages at the 1 MiB ceiling before
+    buffering them (its WebSocket library's defaults allow far more).
+
 Interoperability is unaffected by the subprotocol gaps in the
 meantime, because absence of a subprotocol is tolerated in both
 directions and `TVersion` does all version work.
@@ -607,15 +619,20 @@ message RVersion {
 ```
 
 A `TVersion.max_envelope_size` of 0 means the client states no
-preference, and the negotiated value is then the server's limit.
-Otherwise the negotiated value is the smaller of the client's value
-and the server's limit, but a server MUST NOT fix an
-`RVersion.max_envelope_size` below 128 KiB, so that every envelope
-carrying a payload at the 64 KiB limit (see "Rate limits and abuse")
-fits. The negotiated `max_envelope_size` applies to envelopes in both
-directions, and a sender MUST NOT send an envelope larger than it; a
-server splits a catch-up across `RCatchUp` batches (`has_more`) to
-stay within it. This supersedes "Informational" in the `TVersion`
+preference. Otherwise the server takes the smaller of the client's value
+and its own limit, and raises the result to 128 KiB if it is lower: a
+server MUST NOT fix an `RVersion.max_envelope_size` below 128 KiB, and
+its own limit is therefore at least 128 KiB. The value `RVersion`
+carries is the negotiated `max_envelope_size`; both peers use that value,
+not one computed from their own offer, so a client that offered less
+than 128 KiB is held to 128 KiB. The negotiated value applies to
+envelopes in both directions, and a sender MUST NOT send an envelope
+larger than it. The `TPublish` bound under "Rate limits and abuse" keeps
+every `DDeliver`, and every `RCatchUp` carrying one delivery, within
+128 KiB, and a server splits a catch-up across `RCatchUp` batches
+(`has_more`), each holding at least one delivery, to stay within the
+negotiated value. This supersedes "Informational" in the `TVersion`
+comment and "min of client offer and server limit" in the `RVersion`
 comment for the purposes of rule 3 of the carrier contract.
 
 If the server cannot agree on a version (the client offered a
@@ -804,7 +821,9 @@ with one that completed and passed within the previous 5 seconds.
   open across such a check and retry, and MAY answer the `TPing` that
   triggered it, but MUST close the session once 60 seconds of session
   time have passed since the last check that completed and passed
-  (for a new session, since `RHello`).
+  (for a new session, since `RHello`). The hub MUST NOT send
+  `DSessionRevoked` when it closes a session only because checks could
+  not complete.
 
 This bounds a revoked-but-live session to 30 seconds plus the time one
 check takes to complete while the registration store is reachable, and
@@ -1972,6 +1991,17 @@ Initial v1 limits (subject to public-beta tuning):
 | Pair sessions | 3 concurrent | Per account |
 | TRoster | not yet set | Per session and per account |
 
+Subject to rule 3 (which requires closing above the 1 MiB hard ceiling
+without decoding and permits closing above a lower negotiated
+`max_envelope_size`), a hub MUST answer `RError(code=ENVELOPE_TOO_LARGE)`
+on its tag, without publishing, to a `TPublish` whose envelope exceeds
+96 KiB, even when the session's negotiated `max_envelope_size` is
+larger. The 64 KiB payload limit alone does not bound what a subscriber
+receives, because `topic` and `payload_type` are copied into the
+`DDeliver`. Without this bound, one publish could produce a delivery that
+no subscriber can accept and that every catch-up replays for the
+retention period.
+
 Every limit is scoped to a session or an account, never to a carrier
 artifact. The carrier-session-rate limit counts new **carrier
 sessions**: on the WSS binding, WebSocket upgrades that complete,
@@ -2220,8 +2250,8 @@ carrier session that has not reached `RHello` or pairing wait within
 zero-length binary message, and a stream carrier closes on a `len32`
 of 0. On the WSS binding every frame and every reassembled message is
 bounded at 1 MiB from upgrade completion. A forwarded client address is
-taken only from a configured trusted proxy. A
-`TVersion.max_envelope_size` of 0 states no preference, a server never
-fixes a negotiated value below 128 KiB, and the negotiated value applies
-in both directions. "Connection rate" is renamed "Carrier-session rate". `TVersion` remains the only version
-authority.*
+taken only from a configured trusted proxy. A `TVersion.max_envelope_size`
+of 0 states no preference, a server never fixes a negotiated value below
+128 KiB, the negotiated value applies in both directions, and a hub
+rejects a `TPublish` envelope over 96 KiB. "Connection rate" is renamed
+"Carrier-session rate". `TVersion` remains the only version authority.*
