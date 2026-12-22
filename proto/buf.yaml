@@ -1,0 +1,16 @@
+# Used by CI only (.github/workflows/ci.yml); nothing else reads it. quickring.proto is the canonical, versioned wire
+# contract: implementations vendor a pinned copy and generate their own bindings.
+#
+# Lint is MINIMAL on purpose (package/directory structure only). The STANDARD rules want enum values renamed
+# (ERROR_CODE_ prefixes, *_UNSPECIFIED zero values), and a rename is a wire-visible change for the JSON profile.
+# Breaking-change detection is WIRE_JSON: removing, renumbering or retyping a field, or renaming one (which changes the
+# JSON name), fails a pull request. See README.md "Versioning": changes are additive.
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - MINIMAL
+breaking:
+  use:
+    - WIRE_JSON

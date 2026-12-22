@@ -1,0 +1,90 @@
+# CI for a public SlashBuilder repository. Hearth is a specification repository (prose spec plus the canonical protobuf
+# schema), so there is no Rust or Dart to build: the checks are that the schema compiles, that it does not break the
+# wire contract, and the same hygiene and sign-off rules as the Kits.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read           # least privilege; jobs that need more declare it themselves
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUF_VERSION: 1.76.0
+
+jobs:
+  proto:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0     # `buf breaking` compares against the base branch in git history
+          persist-credentials: false
+      # Installs buf only (no BSR login, no push). Pinned by version here so a new buf release cannot change the verdict.
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          version: ${{ env.BUF_VERSION }}
+          setup_only: true
+      - name: Schema compiles
+        run: buf build proto
+      - name: Lint (structure; rules in proto/buf.yaml)
+        run: buf lint proto
+      # The schema is a one-way-door contract (proto/README.md "Versioning"): changes are additive. Fails a pull request
+      # that removes, renumbers, retypes or renames a field relative to the base branch.
+      - name: No breaking change against the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: buf breaking proto --against ".git#branch=origin/${BASE_REF},subdir=proto"
+
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No agent context or private submodules in a public repo
+        run: |
+          set -eu
+          if git ls-files | grep -E '(^|/)(AGENT\.md|CLAUDE\.md|\.gitmodules)$|^\.claude/'; then echo "forbidden file tracked"; exit 1; fi
+      - name: No internal hosts, addresses or bot names
+        run: |
+          set -eu
+          if git grep -n -I -E 'softsurve\.com|192\.168\.[0-9]+\.[0-9]+|\bjbot\b' -- . ':!.github/workflows/ci.yml'; then echo "internal reference found"; exit 1; fi
+      # Three existing doc lines name private studio repositories. Reported as warnings so they get cleaned up in a
+      # docs change; promote this to a failure when they are gone.
+      - name: Private repository names (warning only for now)
+        run: |
+          git grep -n -I -E 'dlockamy/(vault|agents|skills|context)|lockamy-studios/' -- . ':!.github/workflows/ci.yml' \
+            | while IFS= read -r hit; do echo "::warning::private repository name in a public repo: $hit"; done || true
+
+  dco:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit is signed off
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          missing=0
+          for c in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            if ! git show -s --format=%B "$c" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "commit $c has no Signed-off-by line (use: git commit -s)"; missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
