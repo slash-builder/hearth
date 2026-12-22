@@ -1,6 +1,15 @@
 # CI for a public SlashBuilder repository. Hearth is a specification repository (prose spec plus the canonical protobuf
 # schema), so there is no Rust or Dart to build: the checks are that the schema compiles, that it does not break the
 # wire contract, and the same hygiene and sign-off rules as the Kits.
+#
+# What runs when:
+#   pull_request    proto (build, lint, breaking), hygiene, dco
+#   push to main    proto (build, lint only), hygiene. `buf breaking` has nothing to compare against on a push, so a
+#                   direct push to main is NOT checked for breaking changes; only pull requests are.
+#
+# `buf breaking` reads its rules from proto/buf.yaml in the PR HEAD, not from the base branch. A pull request that edits
+# proto/buf.yaml (drops a rule, adds an ignore) is checked under its own weakened config. A reviewer must read any change
+# to proto/buf.yaml and to this file; CODEOWNERS for proto/ and .github/ would make that automatic (not set up here).
 name: ci
 
 on:
@@ -13,7 +22,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # a run on main is never cancelled
 
 env:
   BUF_VERSION: 1.76.0
@@ -35,11 +44,12 @@ jobs:
       - name: Schema compiles
         run: buf build proto
       - name: Lint (structure; rules in proto/buf.yaml)
+        if: ${{ !cancelled() }}
         run: buf lint proto
       # The schema is a one-way-door contract (proto/README.md "Versioning"): changes are additive. Fails a pull request
       # that removes, renumbers, retypes or renames a field relative to the base branch.
       - name: No breaking change against the base branch
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
           BASE_REF: ${{ github.base_ref }}
         run: buf breaking proto --against ".git#branch=origin/${BASE_REF},subdir=proto"
@@ -54,16 +64,22 @@ jobs:
       - name: No agent context or private submodules in a public repo
         run: |
           set -eu
-          if git ls-files | grep -E '(^|/)(AGENT\.md|CLAUDE\.md|\.gitmodules)$|^\.claude/'; then echo "forbidden file tracked"; exit 1; fi
+          if git ls-files | grep -E '(^|/)(AGENTS?\.md|CLAUDE\.md|\.gitmodules)$|^\.claude/'; then echo "forbidden file tracked"; exit 1; fi
       - name: No internal hosts, addresses or bot names
+        if: ${{ !cancelled() }}
         run: |
           set -eu
           if git grep -n -I -E 'softsurve\.com|192\.168\.[0-9]+\.[0-9]+|\bjbot\b' -- . ':!.github/workflows/ci.yml'; then echo "internal reference found"; exit 1; fi
-      # Three existing doc lines name private studio repositories. Reported as warnings so they get cleaned up in a
-      # docs change; promote this to a failure when they are gone.
+      # Existing docs name private studio repositories. Reported as warnings so they get cleaned up in a docs change;
+      # promote this step to a failure when they are gone. Matches any owner/repo under the studio's personal and legacy
+      # owners (dlockamy, lockamy-studios, quickring), not a list of names: a list of private repository names in a public
+      # file would itself disclose them. Private repositories under slash-builder and benixos cannot be detected this way;
+      # the pull request that added this step lists the ones found by hand. The lookbehind skips paths such as
+      # proto/quickring/v1/.
       - name: Private repository names (warning only for now)
+        if: ${{ !cancelled() }}
         run: |
-          git grep -n -I -E 'dlockamy/(vault|agents|skills|context)|lockamy-studios/' -- . ':!.github/workflows/ci.yml' \
+          git grep -n -I -P '(?<![A-Za-z0-9_./-])(dlockamy|lockamy-studios|quickring)/[A-Za-z0-9._-]+' -- . ':!.github/workflows/ci.yml' \
             | while IFS= read -r hit; do echo "::warning::private repository name in a public repo: $hit"; done || true
 
   dco:
