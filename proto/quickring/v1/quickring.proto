@@ -136,12 +136,13 @@ message RVersion {
   string version = 1;           // highest version both support
   uint32 max_envelope_size = 2; // actual ceiling: min(client offer, server limit)
 
-  // Server-issued random nonce for device proof-of-possession at THello
-  // (additive). Delivered before THello so a paired client can sign
-  // (hello_challenge ‖ account_id ‖ device_id) with its device key and set
-  // THello.device_key_signature. Empty for servers that do not challenge;
-  // clients that hold no device key ignore it. No new round trip — RVersion
-  // already precedes THello.
+  // Server-issued random 32-byte nonce for device proof-of-possession at
+  // THello (additive). Delivered before THello so a paired client can sign
+  // the proof-of-possession message (protocol.md, "Proof-of-possession
+  // message"; the format is selected by hello_pop_format) with its device
+  // key and set THello.device_key_signature. Empty for servers that do not
+  // challenge; clients that hold no device key ignore it. No new round trip —
+  // RVersion already precedes THello.
   bytes hello_challenge = 3;
 
   // Hub build/version string (additive) — diagnostic only. Purely
@@ -154,6 +155,17 @@ message RVersion {
   // RECOMMENDED form is "<semver>+<shortsha>" (e.g. CARGO_PKG_VERSION plus an
   // optional GIT_SHA) and it SHOULD stay short (<= 64 bytes).
   string server_version = 4;
+
+  // The highest proof-of-possession message format this hub verifies
+  // (additive). 0 (or absent): the unlabeled format only. 1: the labeled
+  // format "qr-hello-pop-v1" ‖ 0x00 ‖ hello_challenge ‖ len16(hub_authority)
+  // ‖ hub_authority ‖ len16(account_id) ‖ account_id ‖ len16(device_id) ‖
+  // device_id. A negotiated field: unlike server_version, a client MUST
+  // branch on it. In both formats account_id and device_id each match
+  // [A-Za-z0-9-]{1,128}; a client MUST NOT sign otherwise, and a hub checks
+  // this before it verifies any signature. See protocol.md,
+  // "Proof-of-possession message", for the transition rules.
+  uint32 hello_pop_format = 5;
 }
 
 message THello {
@@ -173,7 +185,8 @@ message THello {
   // Device proof-of-possession binding (additive; field 6 is the slot the
   // oneof historically reserved for device-key auth). NOT a oneof arm: it is
   // orthogonal to `auth` and coexists with bearer_token. When present, it is an
-  // Ed25519 signature over (hello_challenge ‖ account_id ‖ device_id) using the
+  // Ed25519 signature over the proof-of-possession message (the format
+  // RVersion.hello_pop_format selects) using the
   // device's registered key. The `auth` credential still resolves the account
   // exactly as today; if this signature is present the server ADDITIONALLY
   // verifies it against the registered key for (account, device_id) and rejects
@@ -209,6 +222,9 @@ message RPing {
 // ===========================================================================
 
 message TSubscribe {
+  // Topic grammar and authorization: protocol.md, "Topic naming convention".
+  // Shapes include account/<account_id>/mailbox/<name>; "channel" is never a
+  // topic kind.
   string topic = 1;
   // QR-134: a subscription is ALWAYS forward-only. Catch-up across a gap is
   // TCatchUp's job and TCatchUp's alone — one catch-up path, not two.
@@ -577,15 +593,39 @@ enum SessionRevokeReason {
 // ===========================================================================
 
 message TCatchUp {
-  string subscription_id = 1; // implies topic + authorization
-  int64 since_ms = 2;         // messages with server_time_ms > since_ms
-  uint32 limit = 3;           // max in this batch; server may return fewer
+  // Implies the topic. Resolves only within the session that created it; the
+  // hub re-checks the subscription's authorization on every TCatchUp and
+  // refuses with TOPIC_UNAUTHORIZED if it no longer holds.
+  string subscription_id = 1;
+  // The time half of the cursor. Without after_message_id: messages with
+  // server_time_ms > since_ms. With it: see field 4.
+  int64 since_ms = 2;
+  // Max in this batch; server may return fewer. If more remain, RCatchUp
+  // sets has_more. The next cursor follows protocol.md, "Paging".
+  uint32 limit = 3;
+  // The id half of the cursor (additive). When present, the cursor is the
+  // pair (since_ms, after_message_id), exclusive: messages whose
+  // (server_time_ms, message_id) is greater, message_id compared byte-wise.
+  // The empty string sorts below every id, so (T, "") means
+  // server_time_ms >= T. A value that is neither empty nor a canonical ULID
+  // (26 uppercase Crockford base32 characters, first character 0 to 7) is
+  // CATCHUP_CURSOR_INVALID.
+  optional string after_message_id = 4;
 }
 
 message RCatchUp {
   repeated DDeliver deliveries = 1; // same shape as live deliveries
+  // True if more messages matched than this batch holds. When true, the next
+  // cursor is the LAST DELIVERY's (server_time_ms, message_id), not
+  // server_time_ms below, which would skip the undelivered backlog.
   bool has_more = 2;
-  int64 server_time_ms = 3; // use as the next since_ms to avoid races
+  // The hub's watermark at the moment of RCatchUp. It is the next cursor,
+  // as (server_time_ms, ""), ONLY when has_more is false.
+  int64 server_time_ms = 3;
+  // True iff the hub applied TCatchUp.after_message_id (additive). A hub that
+  // predates field 4 never sets it, so the client learns that its cursor was
+  // read as since_ms alone and falls back as protocol.md, "Paging", says.
+  bool cursor_applied = 4;
 }
 
 // ===========================================================================
@@ -905,6 +945,8 @@ enum ErrorCode {
 
   // Catch-up
   CATCHUP_HORIZON_EXCEEDED = 30;
+  // TCatchUp.after_message_id is neither empty nor a canonical ULID.
+  CATCHUP_CURSOR_INVALID = 31;
 
   // Pairing
   PAIR_SESSION_NOT_FOUND = 40;
