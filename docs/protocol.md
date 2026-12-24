@@ -741,9 +741,10 @@ registered key as unproven.
 MUST NOT take the "no registered key" path. The hub refuses every hello for it
 with `AUTH_INVALID`, permanently. A removed device that pairs again gets a
 **new** device id: pairing mints `new_device_id` at CLAIM (see "Device
-pairing"), so the revoked mark stays on the old id and is never cleared. A
-pairing that carries no `new_device_id` (a v1 pairing) MUST NOT register a
-revoked id. Without this rule, removing a registration on revocation would
+pairing"), so the revoked mark stays on the old id and is never cleared. No
+registration path (a pairing, including a v1 pairing that carries no
+`new_device_id`; provisioning, including device 0 at signup; or recovery)
+MUST register a revoked id. Without this rule, removing a registration on revocation would
 drop the id into bearer-only behaviour, and any holder of an account
 credential could then connect as the revoked device. How the hub remembers a
 revoked id is implementation.
@@ -768,7 +769,9 @@ not challenge or selects format 0.
 
 On the client side ("public beta" is defined under "Versioning"; a
 "registered device key" is a key the hub registered for the device at
-pairing or provisioning, not merely a key the device has generated):
+pairing or provisioning, as recorded by the client when that pairing or
+provisioning completed, not merely a key the device has generated or one
+from a pairing that did not complete):
 
 - A client MUST sign the labeled format when the hub selects format 1.
 - **Before public beta**, a client that holds a registered device key
