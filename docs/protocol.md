@@ -62,8 +62,11 @@ with `TOPIC_INVALID`, ignores `TCatchUp.after_message_id`, never sets
 Fabric Kit signs only the unlabeled proof-of-possession message (it
 already applies the identifier rule before signing, `hello_id_ok`) and
 documents `RCatchUp.server_time_ms` as the next cursor even when
-`has_more` is true. Each gap fails closed or falls back as the rules
-above describe.
+`has_more` is true. Neither yet follows the other rules added that day
+(the safe watermark, the `TCatchUp` check order, the hub-authority
+canonical form, the challenge-length and unknown-format rules, and the
+downgrade rules for a device that has proved the labeled format). Each
+gap fails closed or falls back as the rules below describe.
 
 Interoperability is unaffected by the subprotocol gaps in the
 meantime, because absence of a subprotocol is tolerated in both
@@ -627,25 +630,36 @@ message RVersion {
   // that does not set it.
   string server_version = 4;
 
-  // The highest proof-of-possession message format this hub verifies.
-  // 0 (or absent): the unlabeled format only. 1: the labeled format
-  // "qr-hello-pop-v1". A negotiated field: unlike server_version, a
-  // client MUST branch on it.
+  // The proof-of-possession message format this hub selects. 0 (or
+  // absent): the unlabeled format. 1: the labeled format
+  // "qr-hello-pop-v1". Any other value: a client that does not implement
+  // it MUST NOT sign and fails the hello. A negotiated field: unlike
+  // server_version, a client MUST branch on it.
   uint32 hello_pop_format = 5;
 }
 ```
 
 **Proof-of-possession message.** A client that holds a device key and
-receives a non-empty `hello_challenge` signs one of two messages,
-chosen by `RVersion.hello_pop_format`.
+receives a non-empty `hello_challenge` signs the message that
+`RVersion.hello_pop_format` selects. Test vectors for both formats are
+in "Appendix: conformance vectors".
 
-**Identifier rule (both formats).** `account_id` and `device_id` in a
-proof-of-possession message each match `[A-Za-z0-9-]{1,128}`. A client
-MUST NOT sign either format when an id does not match. A hub MUST check
-both ids against this rule, and refuse with `AUTH_INVALID`, before it
-verifies any signature.
+**Challenge length.** A non-empty `hello_challenge` is exactly 32 bytes.
+A hub MUST NOT send any other length. A client MUST refuse to sign a
+challenge of any other length and fails the hello. The labeled layout
+below relies on this: the challenge has no length prefix, so the
+`len16(hub_authority)` that follows it is found only because the
+challenge length is fixed.
 
-- `hello_pop_format >= 1`: the **labeled** format. The client MUST sign
+**Identifier rule (both formats).** `account_id` and `device_id` each
+consist entirely of 1 to 128 bytes, each byte in `[A-Za-z0-9-]`. A
+client MUST NOT sign either format when an id breaks this rule. A hub
+MUST check both ids against it before it verifies any signature, and
+MUST refuse with `AUTH_INVALID` when either breaks it.
+
+**Format values.**
+
+- `1`: the **labeled** format. The client MUST sign
 
   ```text
   "qr-hello-pop-v1" ‖ 0x00
@@ -656,17 +670,9 @@ verifies any signature.
   ```
 
   `len16` is the byte length as a big-endian unsigned 16-bit integer.
-  `hub_authority` is the host name the client verified the hub under
-  (on the WSS binding, the TLS server name it checked, lowercase, with
-  no port and no trailing dot). On a carrier with no TLS server
-  identity it is the hub name the client was configured with. The hub
-  verifies against each name it is configured to serve, and refuses
-  with `AUTH_INVALID` when none verifies. This binds a proof to one
-  hub, so a hub cannot pass another hub's challenge through to a client
-  and reuse the proof. It needs no call to any other service. The
-  context string is fixed bytes. It does not follow any rename of the
-  protocol.
-- `hello_pop_format` 0 or absent: the **unlabeled** format,
+  The context string is fixed bytes. It does not follow any rename of
+  the protocol.
+- `0` or absent: the **unlabeled** format,
   `hello_challenge ‖ account_id ‖ device_id`, with no prefixes. It is
   deprecated. It is not injective across `(account_id, device_id)`
   splits, carries no domain-separation context and names no hub. Its
@@ -674,23 +680,76 @@ verifies any signature.
   signatures, and a TLS 1.3 CertificateVerify input when the device key
   is also a TLS key, which begins with 64 bytes of 0x20) rests **only**
   on the identifier rule above: a hub chooses the first 32 bytes, and
-  only the rule keeps the bytes that follow them out of that run. A
-  client that has received `hello_pop_format >= 1` from a hub authority
-  SHOULD refuse to sign the unlabeled format for that authority again.
+  only the rule keeps the bytes that follow them out of that run.
+- Any other value: a client that does not implement it MUST NOT sign
+  and MUST fail the hello (fail closed). A v1 hub sends only 0 or 1. A
+  later format needs the client to offer it first (an additive
+  `TVersion` field), so that a hub never selects a format the client
+  does not know.
 
-**Transition.** A hub that sends `hello_pop_format = 1` verifies the
-labeled message first. It verifies the unlabeled message second only
-while its operator has enabled unlabeled acceptance (on the reference
-hub, the setting `accept_unlabeled_pop`), and that setting is off by
-default in every release from public beta on. Once a device has
-proved the labeled format to a hub, that hub MUST refuse the unlabeled
-format from that device for as long as it holds the device's
-registration, whatever the setting. How the hub remembers this is
-implementation. A hub logs the transitions: the first labeled
-verification for a device, and each unlabeled acceptance. It rejects
-with `AUTH_INVALID` when no permitted format verifies. When public beta opens a hub sends
-`hello_pop_format >= 1`, and a client refuses to sign the unlabeled
-format.
+**Hub authority.** `hub_authority` is the name the client verified the
+hub under, in canonical form:
+
+- A DNS name is in A-label form (each non-ASCII label as IDNA punycode),
+  exactly the name the client sent as the TLS server name (SNI) and
+  checked the certificate against, in lowercase ASCII, with no port and
+  no trailing dot.
+- When the client connected to an IP address, no SNI is sent. The
+  authority is then the address in canonical text form (IPv4 dotted
+  decimal; IPv6 as RFC 5952 text, without brackets). A hub accepts an
+  IP-literal authority only if it is configured with that literal.
+- On a carrier with no TLS server identity, it is the hub name the
+  client was configured with, in the same form.
+- The empty string is invalid. A client MUST NOT sign with it, and a
+  hub MUST refuse it.
+
+A hub normalises each name it is configured to serve in the same way,
+verifies against each, and refuses with `AUTH_INVALID` when none
+verifies. An alias or a CDN name works only if the hub is configured to
+serve that name; a client that reached the hub under any other name
+fails closed. This binds a proof to one hub, so a hub cannot pass
+another hub's challenge through to a client and reuse the proof. It
+needs no call to any other service.
+
+**Downgrade protection.** Once a device has proved the labeled format
+to a hub, that hub MUST, for as long as it holds that device's
+registration, refuse with `AUTH_INVALID` a hello for that device that:
+
+- omits `THello.device_key_signature`;
+- carries a signature over the unlabeled format; or
+- carries a signature that does not verify under the device's
+  registered key.
+
+This holds whatever the hub's transition setting. How the hub remembers
+it is implementation.
+
+**Devices with no registered key.** A hello for a device id that has no
+registered key keeps bearer-only behaviour: the hub does not reject it,
+and it ignores a signature it has no key to verify. A key is registered
+only when a device pairs or is provisioned, so such a device has nothing
+to prove with. Refusing it would make proof-of-possession a condition
+of connecting, which this version does not make. As a consequence,
+proof-of-possession proves only registered device ids. A hub or client
+that authorizes by `sender_device_id` MUST treat a device id with no
+registered key as unproven.
+
+**Transition.** A hub that selects format 1 verifies the labeled
+message first. It verifies the unlabeled message second only until a
+hard end that its operator configures, and every hub release from public
+beta on MUST ship with that hard end in effect by default, so that it
+verifies only the labeled format. A hub logs the transitions: the first
+labeled verification for a device, and each unlabeled acceptance. It
+rejects with `AUTH_INVALID` when no permitted format verifies.
+
+On the client side:
+
+- A client MUST sign the labeled format when the hub selects format 1.
+- A client that has received format 1 from a hub authority SHOULD
+  refuse to sign the unlabeled format for that authority again.
+- **A client release from public beta on MUST NOT sign the unlabeled
+  format**, whatever the hub selects. A malicious hub simply never
+  selects format 1, so the rule binds the client release, not anything
+  the client can observe on the wire.
 
 A `TVersion.max_envelope_size` of 0 means the client states no
 preference. Otherwise the server takes the smaller of the client's value
@@ -789,10 +848,12 @@ message THello {
   // against the registered key for (account, device_id) and rejects
   // with RError(code=AUTH_INVALID) on mismatch — binding a
   // self-asserted device_id to a key the holder can prove, without
-  // replacing token auth. Absent, or no key on file for the device →
-  // unchanged bearer-only behavior (a device that has never paired is
-  // not rejected). A standalone field precisely so it can bind
-  // alongside a token now and later stand alone (tokenless
+  // replacing token auth. No key on file for the device → unchanged
+  // bearer-only behavior (a device that has never paired is not
+  // rejected). Absent → bearer-only too, EXCEPT for a device that has
+  // proved the labeled format: see "Downgrade protection". A standalone
+  // field precisely so it can bind alongside a token now and later stand
+  // alone (tokenless
   // proof-of-possession: auth unset + signature present, once the
   // server can resolve an account from the key) without a wire break.
   bytes device_key_signature = 6;
@@ -931,7 +992,10 @@ Components:
 
 Topic names are validated at subscribe / publish time. Invalid names
 return `RError(code=TOPIC_INVALID)`. Every shape not in the table is
-invalid.
+invalid, and a hub MUST NOT define shapes of its own. That includes
+`account/<account_id>/roster`: a roster topic was considered and
+rejected (see "Roster read"), and a hub that still serves one does so
+outside this protocol.
 
 Mailbox names:
 
@@ -972,13 +1036,20 @@ the account's ordinary class:
   mailboxes a hub-side grant names. For such a device every other
   topic, including `broadcast`, `feed`, `dm/...` and every
   `device/...`, is `TOPIC_UNAUTHORIZED`. Grants are hub policy and are
-  not carried on the wire.
+  not carried on the wire. A hub MAY honour a restricted device's grant
+  on a `device/...` topic that predates mailbox topics only in a
+  compatibility mode its operator enables, and that mode MUST have a
+  stated end date no later than public beta.
 - `TCatchUp` adds no topic of its own: it reads only the topic of the
   subscription it names. A `subscription_id` resolves only within the
-  session that created it. When a `TCatchUp` arrives, the hub MUST
-  re-check that the session is still authorized to subscribe to that
-  topic (a grant may have been narrowed or revoked since `TSubscribe`),
-  and MUST refuse with `TOPIC_UNAUTHORIZED` if it is not.
+  session that created it. A `THello.resume_token` resume re-creates
+  the previous session's subscriptions in the new session, and each one
+  is re-authorized as a `TSubscribe` would be; one that fails is not
+  re-created. When a `TCatchUp` arrives, the hub MUST re-check that the
+  session is still authorized to subscribe to that topic (a grant may
+  have been narrowed or revoked since `TSubscribe`), and MUST refuse
+  with `TOPIC_UNAUTHORIZED` if it is not. The full check order is under
+  "Offline catch-up".
 - **Tenant scope.** A hub that serves more than one tenant (identity
   realm) scopes the whole topic namespace to the tenant the session
   authenticated into. Byte-identical topics in two tenants are
@@ -1014,9 +1085,11 @@ message RSubscribe {
   // Resolved topic (in case the server canonicalised something).
   string topic = 2;
 
-  // Server time at subscribe. The client anchors the next since_ms it
-  // sends on a TCatchUp for this topic to this value (or to the
-  // server_time_ms of the last delivery it actually processed).
+  // Server time at subscribe. A safe watermark (see "Offline
+  // catch-up"): every entry of the topic stamped below it is already
+  // readable. A client that holds no better cursor uses it as the
+  // TCatchUp cursor (server_time_ms, ""), with after_message_id present
+  // and empty, never as a bare since_ms.
   int64 server_time_ms = 3;
 }
 ```
@@ -1040,7 +1113,14 @@ disconnect without a gap and without unbounded replay:
    processed before the drop>, after_message_id = <its message_id>)`, paging
    on `has_more` until drained (see "Paging" under "Offline catch-up"), to
    recover the backlog between the last-seen point and the resubscribe
-   instant.
+   instant. A client that holds only a watermark `W` (the `server_time_ms`
+   of its last `RCatchUp`, or of an `RSubscribe`) sends `(W, "")`, with
+   `after_message_id` present and empty. A client that has processed
+   nothing on the topic and wants none of its history sends no `TCatchUp`.
+   A live delivery's cursor is exact only on a hub whose live deliveries
+   never run ahead of its safe watermark. Where that is not promised, a
+   client that must not miss an entry resumes from its last watermark
+   instead, and relies on step 3 for the overlap.
 3. **Deduplicate on the hub-assigned `message_id`** (the ULID), which is stable
    across both paths. The window between last-seen and resubscribe may be
    delivered by *both* catch-up and live delivery; `message_id` dedup makes the
@@ -1118,11 +1198,11 @@ message RPublish {
   // Redis). Globally unique, not merely per-topic.
   string message_id = 1;
 
-  // Server-assigned timestamp (unix ms UTC). Redundant with the
-  // ULID's embedded time component for ordering, but retained as
-  // an explicit field so clients never have to parse a ULID to
-  // sort. The ULID is the tiebreaker when two messages share a
-  // millisecond.
+  // Server-assigned timestamp (unix ms UTC). The sort key: a topic
+  // is ordered by (server_time_ms, message_id), so the ULID is the
+  // tiebreaker when two messages share a millisecond. The ULID's
+  // embedded time is not used for ordering and may differ from
+  // server_time_ms; clients never parse a ULID to sort.
   int64 server_time_ms = 2;
 }
 ```
@@ -1277,16 +1357,17 @@ close, so delivery of the push can never be assumed.
 message TCatchUp {
   // The subscription to catch up. Implies the topic. Resolves only within
   // the session that created it; the hub re-checks its authorization on
-  // every TCatchUp (see "Topic naming convention").
+  // every TCatchUp (see "Checks" below).
   string subscription_id = 1;
 
   // The time half of the cursor. Without after_message_id: receive
   // messages with server_time_ms > since_ms. With it: see field 4.
   int64 since_ms = 2;
 
-  // Maximum messages to return in this batch. The server may return
-  // fewer. If more remain, RCatchUp signals has_more = true. The next
-  // cursor is set by "Paging" below.
+  // Maximum messages to return in this batch. 0 means no client
+  // preference: the hub uses its own page size, at least one delivery.
+  // The server may return fewer. If more remain, RCatchUp signals
+  // has_more = true. The next cursor is set by "Paging" below.
   uint32 limit = 3;
 
   // The id half of the cursor. When present, the cursor is the pair
@@ -1294,6 +1375,7 @@ message TCatchUp {
   // (server_time_ms, message_id) is greater. The empty string sorts
   // below every id, so (T, "") means server_time_ms >= T. A value that
   // is neither empty nor a canonical ULID is CATCHUP_CURSOR_INVALID.
+  // Presence is significant: absent and "" are different cursors.
   optional string after_message_id = 4;
 }
 
@@ -1303,16 +1385,18 @@ message RCatchUp {
   // expected to unify the two paths.
   repeated DDeliver deliveries = 1;
 
-  // True if more messages matched than this batch holds.
+  // True if more messages below the safe watermark matched than this
+  // batch holds.
   bool has_more = 2;
 
-  // The hub's watermark at the moment of RCatchUp. It is the next
-  // cursor ONLY when has_more is false; see "Paging" below.
+  // The hub's safe watermark for this page. It is the next cursor ONLY
+  // when has_more is false; see "Paging" below.
   int64 server_time_ms = 3;
 
-  // True iff the hub applied TCatchUp.after_message_id. A hub that
-  // predates field 4 never sets it, so the client learns that its
-  // cursor was read as since_ms alone.
+  // True iff the hub applied TCatchUp.after_message_id. False when the
+  // request carried no after_message_id. A hub that predates field 4
+  // never sets it, so the client learns that its cursor was read as
+  // since_ms alone.
   bool cursor_applied = 4;
 }
 ```
@@ -1328,6 +1412,22 @@ needs no monotonic ULID generator. The hub
 returns entries strictly greater than the cursor, oldest first, at
 most `limit`. `after_message_id` need not name a stored entry, so a
 cursor stays valid after the entry it names is pruned.
+
+**Cursor presence is significant.** An absent `after_message_id` is the
+legacy cursor `server_time_ms > since_ms`. A present, empty one is the
+pair `(since_ms, "")`, which includes entries stamped exactly at
+`since_ms`. An implementation MUST preserve proto3 `optional` presence
+for this field: a library that drops it would turn the drained cursor
+`(W, "")` into `> W`, and skip every entry stamped exactly at `W`.
+
+**Checks, in order.** A hub answering a `TCatchUp` checks:
+
+1. The session: a `subscription_id` that this session did not create
+   gets the same `SUBSCRIPTION_NOT_FOUND` as one that does not exist.
+2. Authorization: the re-check under "Topic naming convention",
+   `TOPIC_UNAUTHORIZED`.
+3. The cursor format: `CATCHUP_CURSOR_INVALID`.
+4. The horizon: `CATCHUP_HORIZON_EXCEEDED`.
 
 **Paging (normative).**
 
@@ -1346,14 +1446,25 @@ cursor stays valid after the entry it names is pruned.
   reports the gap. A client MAY keep using this fallback for the rest
   of the session.
 
-**Watermark (hub obligation).** When it answers with `has_more` false,
-the hub MUST ensure that every entry with `server_time_ms` below
-`RCatchUp.server_time_ms` is already readable by catch-up. A hub that
-runs several processes over one store must therefore report a value no
-later than the oldest stamp any of its writers has issued and not yet
-written. How it does that is implementation. The pair cursor fixes the
-loss at a page boundary; only this rule fixes the loss of an entry
-stamped earlier but written later.
+**Safe watermark (hub obligation).** A hub's safe watermark `W` is a
+time such that every entry with `server_time_ms` below `W` is already
+readable by catch-up. On **every** page, not only the last, the hub
+computes `W` when it reads, returns only entries stamped below `W`, sets
+`has_more` only if more such entries remain, and reports `W` as
+`RCatchUp.server_time_ms`. Every cursor a client takes from a page is
+then below that page's `W`, so no entry can later appear behind it.
+
+- A single-process hub that stamps and writes each entry in one step
+  that catch-up reads cannot see half-done may use its current stamp
+  clock as `W`.
+- A hub that runs several processes over one store, or that stamps
+  before it writes, uses a value no later than the oldest stamp any of
+  its writers has issued and not yet written.
+
+How a hub tracks this is implementation. The pair cursor fixes the loss
+at a page boundary; only the watermark fixes the loss of an entry
+stamped earlier but written later. `RSubscribe.server_time_ms` is a
+safe watermark in the same sense.
 
 **Horizon.** The server's short-TTL message store (DynamoDB) retains
 messages for **7 days** in v1. `TCatchUp` with `since_ms` older than 7
@@ -2355,10 +2466,11 @@ Captured for resolution before v0 implementation begins.
   that trusts `sender_device_id`. **Amended (2026-12-23, additive):**
   the signed message gains a context string, length prefixes and the
   hub's authority (`qr-hello-pop-v1`, see "Proof-of-possession
-  message"), selected by `RVersion.hello_pop_format` (field 5). Both
-  formats require `[A-Za-z0-9-]{1,128}` ids. The unlabeled message is
-  verified beside it only while a hub operator enables it, and is
-  retired when public beta opens.
+  message"), selected by `RVersion.hello_pop_format` (field 5). In both
+  formats each id consists entirely of 1 to 128 bytes, each byte in
+  `[A-Za-z0-9-]`. The unlabeled message is verified beside it only
+  until an operator-configured hard end, in effect by default from
+  public beta, and client releases from public beta on never sign it.
 - ~~**Exposing the hub build over the wire.**~~ **Resolved (additive,
   2026-08-20):** `RVersion` now carries `server_version` (field 4), the
   hub's own build string, for diagnostic surfaces (Courier's
@@ -2422,6 +2534,127 @@ Captured for resolution before v0 implementation begins.
   Bitchain's own retrieval path. Repo: `dlockamy/bitchain`.
 - **Lockamy Studios developer agent:** `agents/developer.md` —
   stack conventions, error-handling discipline.
+
+---
+
+## Appendix: conformance vectors
+
+Each vector here was computed by a script, not by hand. An
+implementation compares its own results with these.
+
+### A. Mailbox names
+
+The topic is `account/acct-1/mailbox/<name>`. "Bytes" is the length of
+`<name>`.
+
+| `<name>` | Bytes | Result |
+|---|---|---|
+| `quote.request` | 13 | valid |
+| `site-1` | 6 | valid (and not the device `site-1`) |
+| `a_b-c.0.z9` | 10 | valid |
+| `a` × 64 | 64 | valid |
+| `a` × 32, `.`, `b` × 31 | 64 | valid |
+| `a` × 65 | 65 | `TOPIC_INVALID` |
+| `a` × 32, `.`, `b` × 32 | 65 | `TOPIC_INVALID` |
+| (empty) | 0 | `TOPIC_INVALID` |
+| `a..b` | 4 | `TOPIC_INVALID` |
+| `.a` | 2 | `TOPIC_INVALID` |
+| `a.` | 2 | `TOPIC_INVALID` |
+| `Quote` | 5 | `TOPIC_INVALID` (never case-folded) |
+| `%41` | 3 | `TOPIC_INVALID` (never percent-decoded) |
+| `a`, 0x00, `b` | 3 | `TOPIC_INVALID` |
+| `é` (0xC3 0xA9) | 2 | `TOPIC_INVALID` |
+| `*` | 1 | `TOPIC_INVALID` |
+| `a.*` | 3 | `TOPIC_INVALID` |
+| `a/b` | 3 | `TOPIC_INVALID` |
+
+The topic `account/acct-1/channel/quote.request` is `TOPIC_INVALID`.
+
+### B. Catch-up cursor
+
+One topic holds four entries. They were written in the order m2, m0,
+m3, m1, which is not the order of their ids, so that ties are seen to
+sort by `message_id`:
+
+| Entry | `server_time_ms` | `message_id` |
+|---|---|---|
+| m0 | 1000 | `01JFZ00000000000000000000A` |
+| m1 | 1000 | `01JFZ00000000000000000000B` |
+| m2 | 1000 | `01JFZ00000000000000000000C` |
+| m3 | 1001 | `01JFZ00000000000000000000D` |
+
+`…B` stands for `01JFZ00000000000000000000B`, and so on. "Absent"
+means `after_message_id` is not set. `limit = 0` means the hub's own
+page size, which is larger than 4 here. Every result assumes a safe
+watermark above 1001.
+
+| Request | Result |
+|---|---|
+| `since_ms = 999`, absent, `limit = 2` | m0, m1; `has_more` true; `cursor_applied` false |
+| `since_ms = 1000`, absent | m3 only (the legacy cursor: m1 and m2 are behind it) |
+| `(1000, "")` | m0, m1, m2, m3 (`""` includes the millisecond) |
+| `(999, "")`, `limit = 2` | m0, m1; `has_more` true; `cursor_applied` true |
+| `(1000, …B)`, `limit = 2` | m2, m3; `has_more` false |
+| `(1000, …C)` | m3 |
+| `(1000, …B)` after m1 is pruned | m2, m3 (no existence check) |
+| `(1001, …D)` | nothing; `has_more` false |
+| `(1000, "01jfz00000000000000000000b")`, lowercase | `CATCHUP_CURSOR_INVALID` |
+| `(1000, "81JFZ00000000000000000000B")`, first character `8` | `CATCHUP_CURSOR_INVALID` |
+| `(1000, "01JFZ0000000000000000000B")`, 25 characters | `CATCHUP_CURSOR_INVALID` |
+
+### C. Proof-of-possession messages
+
+The inputs are:
+
+- `hello_challenge`: the 32 bytes 0x00, 0x01, … 0x1f.
+- `hub_authority`: `hub.example.com`. A client that sent the TLS server
+  name `Hub.Example.COM.` uses this canonical form.
+- `account_id`: `acct-1`.
+- `device_id`: `device-0`.
+
+The **labeled** message (format 1) is 83 bytes:
+
+```text
+71722d68656c6c6f2d706f702d763100
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+000f 6875622e6578616d706c652e636f6d
+0006 616363742d31
+0008 6465766963652d30
+```
+
+The **unlabeled** message (format 0) is 46 bytes:
+
+```text
+000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+616363742d31
+6465766963652d30
+```
+
+Signatures use the Ed25519 private key (seed) from RFC 8032 section
+7.1, test 1:
+
+- Seed: `9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60`.
+- Public key: `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
+
+The signatures are:
+
+- Over the labeled message:
+
+  ```text
+  8b5076919b7fd4c16bf701fae7478ca4d107f6f773cd7d4be9d2178e057ccf01
+  5cd7837d6f2a126571085e9d2e4946b1325ebe170f427fd6eb43851f573fa20c
+  ```
+
+- Over the unlabeled message:
+
+  ```text
+  218b64e75d80992da05d220452bb62ae4f2ea6223658513804e17615d5899f74
+  2d7e7829da6c5c836517c5772c2187a676493c1453d5a1dabec6013a6982930a
+  ```
+
+Ed25519 is deterministic, so every correct implementation produces
+these exact bytes. With the same key, the empty message gives RFC 8032's
+own test-1 signature. Check that first.
 
 ---
 
