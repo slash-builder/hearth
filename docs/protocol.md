@@ -641,7 +641,8 @@ message RVersion {
 
 **Proof-of-possession message.** A client that holds a device key and
 receives a non-empty `hello_challenge` signs the message that
-`RVersion.hello_pop_format` selects. Test vectors for both formats are
+`RVersion.hello_pop_format` selects, subject to the client rules under
+"Transition". Test vectors for both formats are
 in "Appendix: conformance vectors".
 
 **Challenge length.** A non-empty `hello_challenge` is exactly 32 bytes.
@@ -696,12 +697,14 @@ hub under, in canonical form:
   no trailing dot.
 - When the client connected to an IP address, no SNI is sent. The
   authority is then the address in canonical text form (IPv4 dotted
-  decimal; IPv6 as RFC 5952 text, without brackets). A hub accepts an
-  IP-literal authority only if it is configured with that literal.
+  decimal; IPv6 as RFC 5952 text, without brackets and without a zone
+  ID). A hub accepts an IP-literal authority only if it is configured
+  with that literal.
 - On a carrier with no TLS server identity, it is the hub name the
   client was configured with, in the same form.
-- The empty string is invalid. A client MUST NOT sign with it, and a
-  hub MUST refuse it.
+- The empty string is invalid, and so is a value longer than 253 bytes.
+  A client MUST NOT sign with either, and a hub MUST refuse either. The
+  cap keeps the high byte of `len16(hub_authority)` at 0x00.
 
 A hub normalises each name it is configured to serve in the same way,
 verifies against each, and refuses with `AUTH_INVALID` when none
@@ -733,6 +736,14 @@ proof-of-possession proves only registered device ids. A hub or client
 that authorizes by `sender_device_id` MUST treat a device id with no
 registered key as unproven.
 
+**Revoked device ids.** A device id whose registration was revoked or
+removed MUST NOT take the "no registered key" path. The hub refuses
+every hello for it with `AUTH_INVALID` until the device is paired again.
+Without this rule, removing a registration on revocation would drop the
+id into bearer-only behaviour, and any holder of an account credential
+could then connect as the revoked device. How the hub remembers a
+revoked id is implementation.
+
 **Transition.** A hub that selects format 1 verifies the labeled
 message first. It verifies the unlabeled message second only until a
 hard end that its operator configures, and every hub release from public
@@ -741,15 +752,23 @@ verifies only the labeled format. A hub logs the transitions: the first
 labeled verification for a device, and each unlabeled acceptance. It
 rejects with `AUTH_INVALID` when no permitted format verifies.
 
-On the client side:
+On the client side ("public beta" is defined under "Versioning"):
 
 - A client MUST sign the labeled format when the hub selects format 1.
-- A client that has received format 1 from a hub authority SHOULD
-  refuse to sign the unlabeled format for that authority again.
-- **A client release from public beta on MUST NOT sign the unlabeled
-  format**, whatever the hub selects. A malicious hub simply never
-  selects format 1, so the rule binds the client release, not anything
-  the client can observe on the wire.
+- **Before public beta**, a client that holds a device key signs the
+  format the hub selects. A client that has received format 1 from a
+  hub authority SHOULD refuse to sign the unlabeled format for that
+  authority again.
+- **A client release from public beta on** that holds a device key MUST
+  fail the hello when `RVersion` selects format 0, omits
+  `hello_pop_format`, or carries an empty `hello_challenge`. It MUST NOT
+  sign the unlabeled format, and MUST NOT fall back to a bearer-only
+  hello without a signature. A malicious hub simply never selects
+  format 1, so the rule binds the client release, not anything the
+  client can observe on the wire.
+
+The hub's refusals for a device that has proved the labeled format
+("Downgrade protection") apply at every stage.
 
 A `TVersion.max_envelope_size` of 0 means the client states no
 preference. Otherwise the server takes the smaller of the client's value
@@ -1024,7 +1043,10 @@ the account's ordinary class:
 
 - It may subscribe to its own targeted topic
   `account/<own_id>/device/<own_device_id>` only, not to a sibling
-  device's.
+  device's. This rule authorizes by the session's `device_id`, so it
+  isolates siblings only for device ids with a registered key. A device
+  id with no registered key is unproven (see "Proof-of-possession
+  message"), and any holder of an account credential can claim it.
 - It may subscribe to `account/<own_id>/broadcast`,
   `account/<own_id>/feed` and every `account/<own_id>/mailbox/<name>`.
 - It may subscribe to a `dm/<a>/<b>` topic if its account is
@@ -1043,9 +1065,14 @@ the account's ordinary class:
 - `TCatchUp` adds no topic of its own: it reads only the topic of the
   subscription it names. A `subscription_id` resolves only within the
   session that created it. A `THello.resume_token` resume re-creates
-  the previous session's subscriptions in the new session, and each one
-  is re-authorized as a `TSubscribe` would be; one that fails is not
-  re-created. When a `TCatchUp` arrives, the hub MUST re-check that the
+  the previous session's subscriptions in the new session, with **new**
+  `subscription_id` values, and each one is re-authorized as a
+  `TSubscribe` would be; one that fails is not re-created. The previous
+  session's ids are invalid in the new session and get
+  `SUBSCRIPTION_NOT_FOUND`. v1 carries no list of re-created
+  subscriptions, so a client catches up only with a `subscription_id`
+  it received in the current session (an `RSubscribe`; see the
+  reconnect recipe). When a `TCatchUp` arrives, the hub MUST re-check that the
   session is still authorized to subscribe to that topic (a grant may
   have been narrowed or revoked since `TSubscribe`), and MUST refuse
   with `TOPIC_UNAUTHORIZED` if it is not. The full check order is under
@@ -1087,9 +1114,10 @@ message RSubscribe {
 
   // Server time at subscribe. A safe watermark (see "Offline
   // catch-up"): every entry of the topic stamped below it is already
-  // readable. A client that holds no better cursor uses it as the
-  // TCatchUp cursor (server_time_ms, ""), with after_message_id present
-  // and empty, never as a bare since_ms.
+  // readable. A client resumes from its last watermark (this value, or
+  // a drained RCatchUp.server_time_ms) as the TCatchUp cursor
+  // (server_time_ms, ""), with after_message_id present and empty: never
+  // as a bare since_ms, and never from a live delivery's cursor.
   int64 server_time_ms = 3;
 }
 ```
@@ -1109,18 +1137,20 @@ disconnect without a gap and without unbounded replay:
 
 1. `TSubscribe(topic)` — resubscribe first, so live delivery covers everything
    from *now* forward with no gap.
-2. `TCatchUp(subscription_id, since_ms = <server_time_ms of the last delivery
-   processed before the drop>, after_message_id = <its message_id>)`, paging
-   on `has_more` until drained (see "Paging" under "Offline catch-up"), to
-   recover the backlog between the last-seen point and the resubscribe
-   instant. A client that holds only a watermark `W` (the `server_time_ms`
-   of its last `RCatchUp`, or of an `RSubscribe`) sends `(W, "")`, with
-   `after_message_id` present and empty. A client that has processed
-   nothing on the topic and wants none of its history sends no `TCatchUp`.
-   A live delivery's cursor is exact only on a hub whose live deliveries
-   never run ahead of its safe watermark. Where that is not promised, a
-   client that must not miss an entry resumes from its last watermark
-   instead, and relies on step 3 for the overlap.
+2. `TCatchUp(subscription_id, since_ms = W, after_message_id = "")`, with
+   `after_message_id` present and empty, paging on `has_more` until drained
+   (see "Paging" under "Offline catch-up"), to recover the backlog between
+   `W` and the resubscribe instant. `W` is the client's **last watermark**
+   for the topic from before the drop: the `server_time_ms` of the last
+   drained `RCatchUp` it fully processed, or the `RSubscribe.server_time_ms`
+   of the subscription that dropped if it caught up from nowhere earlier. A
+   client MUST resume from its last watermark, never from a live delivery's
+   `(server_time_ms, message_id)`: on a hub with several writers, an entry
+   stamped earlier can be written after a later one was delivered live.
+   Entries the client already processed come back and collapse in step 3.
+   A client MAY advance its watermark at any time by draining a
+   `TCatchUp`. A client that has processed nothing on the topic and wants
+   none of its history sends no `TCatchUp`.
 3. **Deduplicate on the hub-assigned `message_id`** (the ULID), which is stable
    across both paths. The window between last-seen and resubscribe may be
    delivered by *both* catch-up and live delivery; `message_id` dedup makes the
@@ -1455,8 +1485,11 @@ computes `W` when it reads, returns only entries stamped below `W`, sets
 then below that page's `W`, so no entry can later appear behind it.
 
 - A single-process hub that stamps and writes each entry in one step
-  that catch-up reads cannot see half-done may use its current stamp
-  clock as `W`.
+  that catch-up reads cannot see half-done takes `W` as a **fresh stamp**
+  drawn at the read from the same clock that stamps publishes (never the
+  last stamp it issued, and never another clock). That clock never goes
+  backwards and issues each stamp at most once, so no entry can be
+  stamped below `W`, or exactly `W`, after `W` is given out.
 - A hub that runs several processes over one store, or that stamps
   before it writes, uses a value no later than the oldest stamp any of
   its writers has issued and not yet written.
@@ -2363,6 +2396,13 @@ stance. See `agents/projects/quickring.md` for the locked rationale.
 - This v1 spec is pre-public-beta. Until v1.0.0 ships publicly,
   the protocol may break without notice. Once public beta opens,
   all changes follow the rules above.
+- **Public beta** begins with the first revision of this specification
+  tagged `v1.0.0-beta.1` (or any later `v1.0.0-beta.*` or `v1.0.0` tag)
+  in this repository. The repository announces it in that tag's release
+  notes. A hub or client release is "from public beta on" when it claims
+  conformance to that revision or a later one. The two MUSTs that public
+  beta gates (the hub's hard end for the unlabeled hello format, and the
+  client's refusal of format 0) are tested against that claim.
 
 ---
 
@@ -2585,8 +2625,10 @@ sort by `message_id`:
 
 `…B` stands for `01JFZ00000000000000000000B`, and so on. "Absent"
 means `after_message_id` is not set. `limit = 0` means the hub's own
-page size, which is larger than 4 here. Every result assumes a safe
-watermark above 1001.
+page size, which is larger than 4 here. **Clock:** the hub's clock is
+mocked at 1002 ms, so its safe watermark is `W = 1002`, and every
+`since_ms` here is within the 7-day horizon. `CATCHUP_HORIZON_EXCEEDED`
+never applies to these vectors.
 
 | Request | Result |
 |---|---|
@@ -2601,6 +2643,20 @@ watermark above 1001.
 | `(1000, "01jfz00000000000000000000b")`, lowercase | `CATCHUP_CURSOR_INVALID` |
 | `(1000, "81JFZ00000000000000000000B")`, first character `8` | `CATCHUP_CURSOR_INVALID` |
 | `(1000, "01JFZ0000000000000000000B")`, 25 characters | `CATCHUP_CURSOR_INVALID` |
+
+**Check order.** Subscription `s-own` belongs to this session and is
+still authorized. `s-revoked` belongs to this session, but its grant
+was revoked. `s-foreign` belongs to another session, and `s-missing`
+does not exist. Each request uses the invalid cursor id `abc`, so the
+earliest failing check decides the result:
+
+| `subscription_id` | Cursor | Result |
+|---|---|---|
+| `s-foreign` | `(999, "abc")` | `SUBSCRIPTION_NOT_FOUND` |
+| `s-missing` | `(999, "abc")` | `SUBSCRIPTION_NOT_FOUND` |
+| `s-revoked` | `(999, "abc")` | `TOPIC_UNAUTHORIZED` |
+| `s-own` | `(999, "abc")` | `CATCHUP_CURSOR_INVALID` |
+| `s-own` | `(999, "")` | success |
 
 ### C. Proof-of-possession messages
 
@@ -2655,6 +2711,40 @@ The signatures are:
 Ed25519 is deterministic, so every correct implementation produces
 these exact bytes. With the same key, the empty message gives RFC 8032's
 own test-1 signature. Check that first.
+
+### D. Hello decisions
+
+**Hub.** The hub selects format 1, with the inputs of C. Unless a row
+says otherwise, the registered key for `device-0` is the test-1 public
+key above, and the unlabeled format is still accepted (its hard end has
+not been reached). "Labeled signature" and "unlabeled signature" are the
+two signatures above. "Proven" means the device has already proved the
+labeled format to this hub.
+
+| Device state | `device_key_signature` | Result |
+|---|---|---|
+| Not proven | Unlabeled | Accepted; still not proven |
+| Not proven | Labeled | Accepted; now proven |
+| Proven | Labeled | Accepted |
+| Proven | Unlabeled | `AUTH_INVALID` (downgrade) |
+| Proven | None | `AUTH_INVALID` (downgrade) |
+| Not proven, hard end reached | Unlabeled | `AUTH_INVALID` |
+| Not proven | None | Accepted, bearer-only |
+| Registered key is RFC 8032 test-2's public key | Labeled | `AUTH_INVALID` |
+| No registered key, never revoked | None | Accepted, bearer-only (unproven) |
+| Registration revoked | None | `AUTH_INVALID` |
+| Any, with `device_id` = `dev a` | Labeled | `AUTH_INVALID`, before any signature is verified |
+
+**Client** holding a device key:
+
+| `RVersion` | Client release | Result |
+|---|---|---|
+| Format 2 (unknown), 32-byte challenge | Any | Fails the hello; signs nothing |
+| Format 0, 32-byte challenge | Before public beta | Signs the unlabeled format |
+| Format 0, 32-byte challenge | From public beta on | Fails the hello; no bearer-only fallback |
+| Format 1, 32-byte challenge | Any | Signs the labeled format |
+| Format 1, 16-byte challenge | Any | Fails the hello |
+| Format 1, empty challenge | From public beta on | Fails the hello |
 
 ---
 

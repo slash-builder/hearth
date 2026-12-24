@@ -137,8 +137,9 @@ message RVersion {
   uint32 max_envelope_size = 2; // actual ceiling: min(client offer, server limit)
 
   // Server-issued random nonce for device proof-of-possession at THello
-  // (additive). When non-empty it is exactly 32 bytes; a client MUST refuse
-  // to sign any other length and fails the hello. Delivered before THello
+  // (additive). When non-empty it is exactly 32 bytes: a hub MUST NOT send
+  // another length, and a client MUST refuse to sign any other length and
+  // fails the hello. Delivered before THello
   // so a paired client can sign the proof-of-possession message
   // (protocol.md, "Proof-of-possession message"; the format is selected by
   // hello_pop_format) with its device key and set
@@ -168,8 +169,12 @@ message RVersion {
   // and device_id each consist entirely of 1 to 128 bytes, each byte in
   // [A-Za-z0-9-]; a client MUST NOT sign otherwise, and a hub MUST refuse
   // with AUTH_INVALID, before it verifies any signature, when either breaks
-  // that rule. hub_authority, the downgrade rules and the transition are in
-  // protocol.md, "Proof-of-possession message".
+  // that rule. hub_authority is at most 253 bytes. A client release from
+  // public beta on (protocol.md, "Versioning") that holds a device key MUST
+  // fail the hello on format 0, an absent field or an empty challenge, and
+  // MUST NOT fall back to bearer-only. hub_authority, the downgrade and
+  // revoked-id rules and the transition are in protocol.md,
+  // "Proof-of-possession message".
   uint32 hello_pop_format = 5;
 }
 
@@ -197,8 +202,9 @@ message THello {
   // the registered key for (account, device_id) and rejects with
   // RError(AUTH_INVALID) on mismatch — binding device_id to a key the holder
   // can prove, without replacing token auth. A device with no registered key
-  // keeps bearer-only behavior and is not rejected; absent → bearer-only
-  // too, EXCEPT that once a device has proved the labeled format the hub
+  // keeps bearer-only behavior and is not rejected (a revoked or removed
+  // id never takes that path: it is refused until re-paired); absent →
+  // bearer-only too, EXCEPT that once a device has proved the labeled format the hub
   // MUST refuse a hello for it that omits this field, signs the unlabeled
   // format, or does not verify under the registered key (protocol.md,
   // "Downgrade protection").
@@ -257,8 +263,10 @@ message RSubscribe {
   string subscription_id = 1; // server-issued handle, echoed in DDeliver
   string topic = 2;           // resolved/canonicalised topic
   // A safe watermark: every entry of the topic stamped below it is already
-  // readable. Without a better cursor, a client uses it as the TCatchUp
-  // cursor (server_time_ms, ""), with after_message_id present and empty.
+  // readable. A client resumes from its last watermark (this value, or a
+  // drained RCatchUp.server_time_ms) as the TCatchUp cursor
+  // (server_time_ms, ""), with after_message_id present and empty, never
+  // from a live delivery's cursor.
   int64 server_time_ms = 3;
 }
 
@@ -606,7 +614,8 @@ enum SessionRevokeReason {
 
 message TCatchUp {
   // Implies the topic. Resolves only within the session that created it (a
-  // foreign id gets SUBSCRIPTION_NOT_FOUND, as a missing one does); the hub
+  // foreign id, including one from before a resume_token resume, gets
+  // SUBSCRIPTION_NOT_FOUND, as a missing one does); the hub
   // re-checks the subscription's authorization on every TCatchUp and
   // refuses with TOPIC_UNAUTHORIZED if it no longer holds. Check order:
   // protocol.md, "Checks, in order".
