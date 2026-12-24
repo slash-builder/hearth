@@ -621,8 +621,9 @@ message RVersion {
   // at THello. A paired client signs the proof-of-possession message
   // (see "Proof-of-possession message" below) with its device key and
   // returns the signature in THello.device_key_signature. Empty from
-  // servers that do not challenge; a client that holds no device key
-  // ignores it. Adds no round trip — RVersion already precedes THello.
+  // servers that do not challenge, which is allowed only before public
+  // beta (see "Transition"); a client that holds no registered device
+  // key ignores it. Adds no round trip — RVersion already precedes THello.
   bytes hello_challenge = 3;
 
   // Hub build/version string. Diagnostic only — informational, and it
@@ -639,7 +640,7 @@ message RVersion {
 }
 ```
 
-**Proof-of-possession message.** A client that holds a device key and
+**Proof-of-possession message.** A client that holds a registered device key and
 receives a non-empty `hello_challenge` signs the message that
 `RVersion.hello_pop_format` selects, subject to the client rules under
 "Transition". Test vectors for both formats are
@@ -736,12 +737,15 @@ proof-of-possession proves only registered device ids. A hub or client
 that authorizes by `sender_device_id` MUST treat a device id with no
 registered key as unproven.
 
-**Revoked device ids.** A device id whose registration was revoked or
-removed MUST NOT take the "no registered key" path. The hub refuses
-every hello for it with `AUTH_INVALID` until the device is paired again.
-Without this rule, removing a registration on revocation would drop the
-id into bearer-only behaviour, and any holder of an account credential
-could then connect as the revoked device. How the hub remembers a
+**Revoked device ids.** A device id whose registration was revoked or removed
+MUST NOT take the "no registered key" path. The hub refuses every hello for it
+with `AUTH_INVALID`, permanently. A removed device that pairs again gets a
+**new** device id: pairing mints `new_device_id` at CLAIM (see "Device
+pairing"), so the revoked mark stays on the old id and is never cleared. A
+pairing that carries no `new_device_id` (a v1 pairing) MUST NOT register a
+revoked id. Without this rule, removing a registration on revocation would
+drop the id into bearer-only behaviour, and any holder of an account
+credential could then connect as the revoked device. How the hub remembers a
 revoked id is implementation.
 
 **Transition.** A hub that selects format 1 verifies the labeled
@@ -752,14 +756,28 @@ verifies only the labeled format. A hub logs the transitions: the first
 labeled verification for a device, and each unlabeled acceptance. It
 rejects with `AUTH_INVALID` when no permitted format verifies.
 
-On the client side ("public beta" is defined under "Versioning"):
+**From public beta on, a hub MUST select format 1** (or a later format
+the client has offered) **and MUST send a 32-byte `hello_challenge` on
+every connection.** It cannot know before `THello` whether the client
+holds a registered key, so it challenges every client. A client without
+a registered key ignores the challenge. A hub that predates public beta
+may send format 0 or no challenge; a client release from public beta on
+then fails the hello (below). That is intended. Such a client release
+MUST say in its release notes that it cannot connect to a hub that does
+not challenge or selects format 0.
+
+On the client side ("public beta" is defined under "Versioning"; a
+"registered device key" is a key the hub registered for the device at
+pairing or provisioning, not merely a key the device has generated):
 
 - A client MUST sign the labeled format when the hub selects format 1.
-- **Before public beta**, a client that holds a device key signs the
+- **Before public beta**, a client that holds a registered device key
+  signs the
   format the hub selects. A client that has received format 1 from a
   hub authority SHOULD refuse to sign the unlabeled format for that
   authority again.
-- **A client release from public beta on** that holds a device key MUST
+- **A client release from public beta on** that holds a registered
+  device key MUST
   fail the hello when `RVersion` selects format 0, omits
   `hello_pop_format`, or carries an empty `hello_challenge`. It MUST NOT
   sign the unlabeled format, and MUST NOT fall back to a bearer-only
@@ -1161,7 +1179,10 @@ disconnect without a gap and without unbounded replay:
 A successful `TSubscribe` returns a `subscription_id` that the
 server uses in subsequent `DDeliver` messages. Multiple subscriptions
 to the same topic are allowed and return distinct `subscription_id`s
-(useful for SDK consumers that wire two independent handlers).
+(useful for SDK consumers that wire two independent handlers). A
+repeated `TSubscribe` never reuses an id. Each subscription receives
+every delivery on its topic, so a client subscribed twice receives
+duplicates and deduplicates by `message_id`.
 
 ### Unsubscribe
 
@@ -1488,8 +1509,9 @@ then below that page's `W`, so no entry can later appear behind it.
   that catch-up reads cannot see half-done takes `W` as a **fresh stamp**
   drawn at the read from the same clock that stamps publishes (never the
   last stamp it issued, and never another clock). That clock never goes
-  backwards and issues each stamp at most once, so no entry can be
-  stamped below `W`, or exactly `W`, after `W` is given out.
+  backwards, so no entry can be stamped below `W` after `W` is given
+  out. An entry stamped exactly `W` later is still returned, because the
+  next cursor `(W, "")` means `>= W`.
 - A hub that runs several processes over one store, or that stamps
   before it writes, uses a value no later than the oldest stamp any of
   its writers has issued and not yet written.
@@ -2728,6 +2750,7 @@ labeled format to this hub.
 | Proven | Labeled | Accepted |
 | Proven | Unlabeled | `AUTH_INVALID` (downgrade) |
 | Proven | None | `AUTH_INVALID` (downgrade) |
+| Proven | Labeled signature with its first byte changed from 0x8b to 0x8a | `AUTH_INVALID` |
 | Not proven, hard end reached | Unlabeled | `AUTH_INVALID` |
 | Not proven | None | Accepted, bearer-only |
 | Registered key is RFC 8032 test-2's public key | Labeled | `AUTH_INVALID` |
@@ -2735,7 +2758,7 @@ labeled format to this hub.
 | Registration revoked | None | `AUTH_INVALID` |
 | Any, with `device_id` = `dev a` | Labeled | `AUTH_INVALID`, before any signature is verified |
 
-**Client** holding a device key:
+**Client** holding a registered device key:
 
 | `RVersion` | Client release | Result |
 |---|---|---|
@@ -2744,6 +2767,7 @@ labeled format to this hub.
 | Format 0, 32-byte challenge | From public beta on | Fails the hello; no bearer-only fallback |
 | Format 1, 32-byte challenge | Any | Signs the labeled format |
 | Format 1, 16-byte challenge | Any | Fails the hello |
+| Format 1, empty challenge | Before public beta | Sends `THello` without a signature (nothing to sign); the hub's downgrade rules then decide |
 | Format 1, empty challenge | From public beta on | Fails the hello |
 
 ---

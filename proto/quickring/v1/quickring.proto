@@ -143,9 +143,11 @@ message RVersion {
   // so a paired client can sign the proof-of-possession message
   // (protocol.md, "Proof-of-possession message"; the format is selected by
   // hello_pop_format) with its device key and set
-  // THello.device_key_signature. Empty for servers that do not challenge;
-  // clients that hold no device key ignore it. No new round trip — RVersion
-  // already precedes THello.
+  // THello.device_key_signature. Empty for servers that do not challenge,
+  // which is allowed only before public beta: from public beta on a hub
+  // MUST send a 32-byte challenge on every connection. Clients that hold no
+  // registered device key ignore it. No new round trip — RVersion already
+  // precedes THello.
   bytes hello_challenge = 3;
 
   // Hub build/version string (additive) — diagnostic only. Purely
@@ -159,22 +161,22 @@ message RVersion {
   // optional GIT_SHA) and it SHOULD stay short (<= 64 bytes).
   string server_version = 4;
 
-  // The proof-of-possession message format this hub selects (additive).
-  // 0 (or absent): the unlabeled format. 1: the labeled format
-  // "qr-hello-pop-v1" ‖ 0x00 ‖ hello_challenge ‖ len16(hub_authority) ‖
-  // hub_authority ‖ len16(account_id) ‖ account_id ‖ len16(device_id) ‖
-  // device_id. Any other value: a client that does not implement it MUST
-  // NOT sign and fails the hello. A negotiated field: unlike
-  // server_version, a client MUST branch on it. In both formats account_id
-  // and device_id each consist entirely of 1 to 128 bytes, each byte in
-  // [A-Za-z0-9-]; a client MUST NOT sign otherwise, and a hub MUST refuse
-  // with AUTH_INVALID, before it verifies any signature, when either breaks
-  // that rule. hub_authority is at most 253 bytes. A client release from
-  // public beta on (protocol.md, "Versioning") that holds a device key MUST
-  // fail the hello on format 0, an absent field or an empty challenge, and
-  // MUST NOT fall back to bearer-only. hub_authority, the downgrade and
-  // revoked-id rules and the transition are in protocol.md,
-  // "Proof-of-possession message".
+  // The proof-of-possession message format this hub selects (additive). 0 (or
+  // absent): the unlabeled format. 1: the labeled format "qr-hello-pop-v1" ‖
+  // 0x00 ‖ hello_challenge ‖ len16(hub_authority) ‖ hub_authority ‖
+  // len16(account_id) ‖ account_id ‖ len16(device_id) ‖ device_id. Any other
+  // value: a client that does not implement it MUST NOT sign and fails the
+  // hello. A negotiated field: unlike server_version, a client MUST branch on
+  // it. In both formats account_id and device_id each consist entirely of 1
+  // to 128 bytes, each byte in [A-Za-z0-9-]; a client MUST NOT sign
+  // otherwise, and a hub MUST refuse with AUTH_INVALID, before it verifies
+  // any signature, when either breaks that rule. hub_authority is at most 253
+  // bytes. From public beta on (protocol.md, "Versioning") a hub MUST select
+  // format 1 (or a later format the client offered), and a client release
+  // that holds a registered device key MUST fail the hello on format 0, an
+  // absent field or an empty challenge, and MUST NOT fall back to
+  // bearer-only. hub_authority, the downgrade and revoked-id rules and the
+  // transition are in protocol.md, "Proof-of-possession message".
   uint32 hello_pop_format = 5;
 }
 
@@ -203,7 +205,8 @@ message THello {
   // RError(AUTH_INVALID) on mismatch — binding device_id to a key the holder
   // can prove, without replacing token auth. A device with no registered key
   // keeps bearer-only behavior and is not rejected (a revoked or removed
-  // id never takes that path: it is refused until re-paired); absent →
+  // id never takes that path: it is refused permanently, and a re-paired
+  // device gets a new id); absent →
   // bearer-only too, EXCEPT that once a device has proved the labeled format the hub
   // MUST refuse a hello for it that omits this field, signs the unlabeled
   // format, or does not verify under the registered key (protocol.md,
