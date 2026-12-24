@@ -1994,6 +1994,7 @@ means adding a new context string here first.
 | `qr-seal-v1` | §7.2 (HPKE `info`) | seal_id ‖ recipient_device_id |
 | `qr-seal-v1-sig` | §7.2 (signature) | blob bytes ‖ recipient_device_id ‖ recipient_x25519_pubkey |
 | `qr-device-fingerprint-v1` | §5.5 | ed25519_pubkey ‖ x25519_pubkey |
+| `qr-hello-pop-v1` | protocol.md, "Proof-of-possession message" (device key, at `THello`) | hello_challenge ‖ hub_authority ‖ account_id ‖ device_id |
 
 **Pre-existing gap, recorded here rather than left implicit:** the F6 v1 pairing
 attestation signs a bare 32-byte `new_device_pubkey` with **no context string
